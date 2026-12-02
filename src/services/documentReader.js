@@ -1,10 +1,16 @@
 // Client for our own document-reading model (10th / SSC, 12th certificate,
-// passport, Aadhaar, PAN). Shared by the admin verification tool and the student
+// passport, Aadhaar, PAN, bank statement). Shared by the admin verification tool and the student
 // upload flow so both send identical requests and get identical errors.
 
 const READER_BASE_URL = process.env.DOCUMENT_READER_URL || 'https://certificate-reader-production.up.railway.app';
 
-const MAX_FILES = { ssc: 1, certificate: 1, passport: 4, aadhaar: 4, pan: 4 };
+const MAX_FILES = { ssc: 1, certificate: 1, passport: 4, aadhaar: 4, pan: 4, bank_statement: 4 };
+
+// How long to wait for the reader. It reads one document at a time, and a
+// scanned bank statement takes 3–6 s a page — a long scan, or one waiting
+// behind another, can take many minutes (the reader's guide says allow 15).
+const TIMEOUT_MS = { bank_statement: 15 * 60 * 1000 };
+const DEFAULT_TIMEOUT_MS = 120000;
 
 // What the model accepts — .doc/.docx uploads still go through the old OCR.
 const READER_MIME_TYPES = new Set([
@@ -19,8 +25,8 @@ class ReaderError extends Error {
   }
 }
 
-// files: [{ buffer, mimetype, originalname }] (multer's shape)
-async function readDocument(docType, files, { consent = false } = {}) {
+// Throws a ReaderError (400) when the request can't be sent as it is.
+function checkRequest(docType, files) {
   if (!MAX_FILES[docType]) {
     throw new ReaderError(400, `Invalid doc_type. Must be one of: ${Object.keys(MAX_FILES).join(', ')}`);
   }
@@ -29,10 +35,18 @@ async function readDocument(docType, files, { consent = false } = {}) {
     const max = MAX_FILES[docType];
     throw new ReaderError(400, `${docType} accepts at most ${max} file${max === 1 ? '' : 's'}`);
   }
+}
+
+// files: [{ buffer, mimetype, originalname }] (multer's shape)
+// password: a locked bank statement's PDF password — passed through to the
+// reader only, never logged or kept.
+async function readDocument(docType, files, { consent = false, password = '' } = {}) {
+  checkRequest(docType, files);
 
   const form = new FormData();
   form.append('doc_type', docType);
   if (docType === 'aadhaar' && consent) form.append('consent', 'yes');
+  if (docType === 'bank_statement' && password) form.append('password', String(password).slice(0, 200));
   for (const f of files) {
     form.append('files', new Blob([f.buffer], { type: f.mimetype || 'application/octet-stream' }), f.originalname);
   }
@@ -42,7 +56,7 @@ async function readDocument(docType, files, { consent = false } = {}) {
     upstream = await fetch(`${READER_BASE_URL}/api/extract`, {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(TIMEOUT_MS[docType] || DEFAULT_TIMEOUT_MS),
     });
   } catch (err) {
     const timedOut = err.name === 'TimeoutError' || err.name === 'AbortError';
@@ -184,4 +198,4 @@ function toLegacyParsed(docType, flat, { subFolder, sourceFile }) {
   return { type, subFolder, sourceFile, fields, source: 'reader' };
 }
 
-module.exports = { readDocument, summarizeResult, toLegacyParsed, ReaderError, READER_MIME_TYPES, MAX_FILES };
+module.exports = { readDocument, checkRequest, summarizeResult, toLegacyParsed, ReaderError, READER_MIME_TYPES, MAX_FILES };
