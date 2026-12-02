@@ -1,5 +1,5 @@
 const express = require('express');
-const { readAuditLog } = require('../services/auditLog');
+const { readAuditLog, searchAuditLog } = require('../services/auditLog');
 const { verifyJWT, requireCompanyAdmin } = require('../middleware/auth');
 
 const router = express.Router();
@@ -11,6 +11,13 @@ const router = express.Router();
 router.get('/', verifyJWT, requireCompanyAdmin, async (req, res) => {
   try {
     const { action, actor, limit } = req.query;
+    // The full history, searched in the database (group / search / before
+    // for "Load more"). Falls back to the older in-memory path without it.
+    const found = await searchAuditLog({
+      action, actor, limit, group: req.query.group, search: req.query.search, before: req.query.before,
+    });
+    if (found) return res.json({ success: true, entries: found.entries, more: found.more });
+
     let entries = await readAuditLog();
     entries = entries.slice().reverse(); // newest first
 
