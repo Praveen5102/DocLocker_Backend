@@ -6,6 +6,12 @@ const { scopeOrgIds } = require('../services/tenantScope');
 const { sessionPayload } = require('../services/session');
 const accounts = require('../services/accounts');
 const { getCompany } = require('../services/companies');
+const multer = require('multer');
+const lenders = require('../services/lenderProfiles');
+const { deleteObject } = require('../services/objectStore');
+
+// Lender KYC documents: memory only, straight to the encrypted bucket.
+const kycUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } });
 
 const router = express.Router();
 
@@ -14,7 +20,10 @@ const router = express.Router();
 // lenders; staff (advisor) → their company's lenders; lenders → nobody.
 
 function sendError(res, err, fallback = 'Internal server error') {
-  if (err instanceof accounts.AccountError) return res.status(err.status).json({ success: false, error: err.message });
+  if (err instanceof accounts.AccountError || err instanceof lenders.LenderProfileError) {
+    return res.status(err.status).json({ success: false, error: err.message });
+  }
+  if (err && err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ success: false, error: 'The file is over 10 MB' });
   console.error('accounts route error:', err.message);
   return res.status(500).json({ success: false, error: fallback });
 }
@@ -50,11 +59,13 @@ router.get('/', verifyJWT, requireCompanyAdmin, async (req, res) => {
 router.get('/bankers', verifyJWT, requireStaff, async (req, res) => {
   try {
     const list = await accounts.listAccounts({ orgIds: await scopeOrgIds(), roles: ['banker'] });
+    const kyc = await lenders.profilesFor(list.map((a) => a.id));
     res.json({
       success: true,
       bankers: list.map((a) => ({
         id: a.id, name: a.name, bank: a.bank, email: a.email || '', status: a.status, createdAt: a.createdAt,
         company: { id: a.company.id, name: a.company.name },
+        ...kyc.get(a.id),
       })),
     });
   } catch (err) {
@@ -82,10 +93,114 @@ router.put('/password', verifyJWT, async (req, res) => {
   }
 });
 
-// POST /api/admins { name, email, role, password, bank?, companyId? }
+// ── A lender's own KYC (before /:id, so "me" isn't taken for an id) ────────
+// A lender fills these in on their first sign-in; until they're complete the
+// server keeps their student files closed (middleware/auth.js).
+async function loadMe(req, res) {
+  if (req.admin.role !== 'banker') {
+    res.status(400).json({ success: false, error: 'Only lender accounts have KYC details' });
+    return null;
+  }
+  return accounts.findById(req.admin.id);
+}
+
+// GET /api/admins/me/lender-profile → { profile, documents, kyc, account }
+router.get('/me/lender-profile', verifyJWT, async (req, res) => {
+  try {
+    const me = await loadMe(req, res);
+    if (!me) return;
+    const [profile, documents] = await Promise.all([lenders.getProfile(me.id), lenders.listDocuments(me.id)]);
+    res.json({
+      success: true, profile, documents, kyc: lenders.kycStatus(profile, documents),
+      account: { name: me.name, email: me.email || '', bank: me.bank || '' },
+    });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// PUT /api/admins/me/lender-profile { designation, mobile, branchName, ... }
+router.put('/me/lender-profile', verifyJWT, async (req, res) => {
+  try {
+    const me = await loadMe(req, res);
+    if (!me) return;
+    const { profile, changed, created } = await lenders.saveProfile(me, req.body || {}, me.name);
+    if (changed.length) {
+      logAudit({
+        orgId: me.orgId, actor: me.name, role: 'banker',
+        action: created ? 'lender.profile_create' : 'lender.profile_update', target: me.name,
+        details: { fields: changed, self: true },
+      });
+    }
+    const documents = await lenders.listDocuments(me.id);
+    res.json({ success: true, profile, kyc: lenders.kycStatus(profile, documents) });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// POST /api/admins/me/lender-documents (multipart: file, kind)
+router.post('/me/lender-documents', verifyJWT, (req, res, next) => {
+  kycUpload.single('file')(req, res, (err) => (err ? sendError(res, err) : next()));
+}, async (req, res) => {
+  try {
+    const me = await loadMe(req, res);
+    if (!me) return;
+    const document = await lenders.storeDocument(me, { kind: req.body.kind, file: req.file }, me.name);
+    logAudit({
+      orgId: me.orgId, actor: me.name, role: 'banker', action: 'lender.document_upload',
+      target: me.name, details: { kind: document.kind, fileName: document.name, self: true },
+    });
+    res.json({ success: true, document });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// GET /api/admins/me/lender-documents/:docId?mode=download
+router.get('/me/lender-documents/:docId', verifyJWT, async (req, res) => {
+  try {
+    const me = await loadMe(req, res);
+    if (!me) return;
+    const found = await lenders.readDocument(me.id, req.params.docId);
+    if (!found) return res.status(404).json({ success: false, error: 'Document not found' });
+    const mode = req.query.mode === 'download' ? 'download' : 'view';
+    const safeName = found.document.name.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', found.document.mimeType);
+    res.setHeader('Content-Disposition', `${mode === 'download' ? 'attachment' : 'inline'}; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Length', found.buffer.length);
+    res.end(found.buffer);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// DELETE /api/admins/me/lender-documents/:docId
+router.delete('/me/lender-documents/:docId', verifyJWT, async (req, res) => {
+  try {
+    const me = await loadMe(req, res);
+    if (!me) return;
+    const removed = await lenders.removeDocument(me.id, req.params.docId);
+    if (!removed) return res.status(404).json({ success: false, error: 'Document not found' });
+    logAudit({
+      orgId: me.orgId, actor: me.name, role: 'banker', action: 'lender.document_remove',
+      target: me.name, details: { kind: removed.kind, fileName: removed.name, self: true },
+    });
+    res.json({ success: true });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// POST /api/admins { name, email, role, password, bank?, companyId?, profile? }
+// profile: a lender's KYC details (services/lenderProfiles.js), required for
+// a new lender and checked before the account is created.
 router.post('/', verifyJWT, requireStaff, async (req, res) => {
   try {
-    const { name, email, role, password, bank, companyId } = req.body || {};
+    const { name, email, role, password, bank, companyId, profile } = req.body || {};
+    if (role === 'banker') lenders.validate({ ...(profile || {}), contactName: profile?.contactName || name });
     const orgId = req.admin.role === 'superadmin' && companyId ? companyId : req.admin.orgId;
     if (orgId !== req.admin.orgId && !(await getCompany(orgId))) {
       return res.status(404).json({ success: false, error: 'Company not found' });
@@ -96,6 +211,10 @@ router.post('/', verifyJWT, requireStaff, async (req, res) => {
     const created = await accounts.createAccount({ orgId, name, email, role, bank, password, createdBy: req.admin.name });
     advisorsCache.clear();
     logAudit({ actor: req.admin.name, role: req.admin.role, action: 'admin.create', target: created.name, details: { role, email: created.email } });
+    if (role === 'banker') {
+      await lenders.saveProfile(created, profile, req.admin.name);
+      logAudit({ actor: req.admin.name, role: req.admin.role, action: 'lender.profile_create', target: created.name, details: { bank: created.bank } });
+    }
     res.json({ success: true, account: accounts.publicAccount(created) });
   } catch (err) {
     sendError(res, err);
@@ -158,9 +277,116 @@ router.delete('/:id', verifyJWT, requireStaff, async (req, res) => {
     if (await accounts.isLastSuperadmin(target)) {
       return res.status(400).json({ success: false, error: 'This is the last active super admin' });
     }
+    // A lender's KYC files go with the account (their rows cascade).
+    const kycKeys = target.role === 'banker' ? await lenders.storageKeysOf(target.id) : [];
     await accounts.deleteAccount(target.id);
     advisorsCache.clear();
-    logAudit({ actor: req.admin.name, role: req.admin.role, action: 'admin.delete', target: target.name, details: { role: target.role } });
+    const removed = await Promise.allSettled(kycKeys.map((k) => deleteObject(k)));
+    const failed = removed.filter((r) => r.status === 'rejected').length;
+    if (failed) console.warn(`[lenders] account deleted but ${failed} KYC file(s) could not be removed`);
+    logAudit({ actor: req.admin.name, role: req.admin.role, action: 'admin.delete', target: target.name, details: { role: target.role, ...(kycKeys.length && { kycFiles: kycKeys.length }) } });
+    res.json({ success: true });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// ── Lender KYC ────────────────────────────────────────────────────────────
+// Details and documents of a lender account, for staff who may manage it.
+async function loadLender(req, res) {
+  const target = await loadManageable(req, res);
+  if (!target) return null;
+  if (target.role !== 'banker') {
+    res.status(400).json({ success: false, error: 'Only lender accounts have KYC details' });
+    return null;
+  }
+  return target;
+}
+
+// GET /api/admins/:id/lender-profile → { profile, documents, kyc }
+router.get('/:id/lender-profile', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const [profile, documents] = await Promise.all([lenders.getProfile(target.id), lenders.listDocuments(target.id)]);
+    res.json({ success: true, profile, documents, kyc: lenders.kycStatus(profile, documents) });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// PUT /api/admins/:id/lender-profile { contactName, designation, ... }
+router.put('/:id/lender-profile', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const { profile, changed, created } = await lenders.saveProfile(target, req.body || {}, req.admin.name);
+    if (changed.length) {
+      logAudit({
+        orgId: target.orgId, actor: req.admin.name, role: req.admin.role,
+        action: created ? 'lender.profile_create' : 'lender.profile_update', target: target.name,
+        details: { fields: changed },
+      });
+    }
+    res.json({ success: true, profile });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// POST /api/admins/:id/lender-documents (multipart: file, kind)
+router.post('/:id/lender-documents', verifyJWT, requireStaff, (req, res, next) => {
+  kycUpload.single('file')(req, res, (err) => (err ? sendError(res, err) : next()));
+}, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const document = await lenders.storeDocument(target, { kind: req.body.kind, file: req.file }, req.admin.name);
+    logAudit({
+      orgId: target.orgId, actor: req.admin.name, role: req.admin.role, action: 'lender.document_upload',
+      target: target.name, details: { kind: document.kind, fileName: document.name },
+    });
+    res.json({ success: true, document });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// GET /api/admins/:id/lender-documents/:docId?mode=download — the file itself
+router.get('/:id/lender-documents/:docId', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const found = await lenders.readDocument(target.id, req.params.docId);
+    if (!found) return res.status(404).json({ success: false, error: 'Document not found' });
+    const mode = req.query.mode === 'download' ? 'download' : 'view';
+    logAudit({
+      orgId: target.orgId, actor: req.admin.name, role: req.admin.role, action: 'lender.document_view',
+      target: target.name, details: { kind: found.document.kind, fileName: found.document.name, mode },
+    });
+    const safeName = found.document.name.replace(/["\\\r\n]/g, '_');
+    res.setHeader('Content-Type', found.document.mimeType);
+    res.setHeader('Content-Disposition', `${mode === 'download' ? 'attachment' : 'inline'}; filename="${safeName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Length', found.buffer.length);
+    res.end(found.buffer);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// DELETE /api/admins/:id/lender-documents/:docId
+router.delete('/:id/lender-documents/:docId', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const removed = await lenders.removeDocument(target.id, req.params.docId);
+    if (!removed) return res.status(404).json({ success: false, error: 'Document not found' });
+    logAudit({
+      orgId: target.orgId, actor: req.admin.name, role: req.admin.role, action: 'lender.document_remove',
+      target: target.name, details: { kind: removed.kind, fileName: removed.name },
+    });
     res.json({ success: true });
   } catch (err) {
     sendError(res, err);

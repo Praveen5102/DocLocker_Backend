@@ -16,6 +16,10 @@ const COMPANY_HEADER = 'x-doclocker-company';
 // Routes a "setup" token (superadmin signed in by name, no email yet) may use.
 const SETUP_ALLOWED = new Set(['/api/auth/me', '/api/auth/me/email']);
 
+// A lender whose KYC isn't complete can only reach these until it is: their
+// own KYC pages, changing their password, and their own sign-in details.
+const kycAllowed = (path) => path.startsWith('/api/admins/me/') || path === '/api/admins/password' || path.startsWith('/api/auth/');
+
 async function resolveAccount(id, tokenVersion) {
   const account = await getAuthAccount(id);
   if (!account) return { error: 'Your account no longer exists' };
@@ -84,6 +88,13 @@ function verifyJWT(req, res, next) {
       return fail(res, 403, 'Add your email address to finish signing in', { setupRequired: true });
     }
     req.admin = toAdmin(account, { setup: Boolean(claims.setup) });
+    if (account.role === 'banker' && !kycAllowed(req.baseUrl + req.path)) {
+      // Lazy: lenderProfiles pulls in storage, which this file shouldn't load early.
+      return require('../services/lenderProfiles').isKycComplete(account.id).then((complete) => {
+        if (!complete) return fail(res, 403, 'Complete your details and upload your ID to open student files.', { kycRequired: true });
+        enterScope(req, scopeFor(req.admin, req), next);
+      });
+    }
     enterScope(req, scopeFor(req.admin, req), next);
   }).catch((err) => {
     console.error('auth lookup failed:', err.message);

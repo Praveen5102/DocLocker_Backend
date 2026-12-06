@@ -72,11 +72,14 @@ async function upload(parentId, name, buffer) {
 // ── Snapshot ─────────────────────────────────────────────────────────────────
 
 async function buildSnapshot() {
-  const [orgs, students, documents, migrations] = await Promise.all([
+  const [orgs, students, documents, migrations, lenderProfiles, lenderDocuments] = await Promise.all([
     query('SELECT * FROM organizations ORDER BY created_at'),
     query('SELECT * FROM students ORDER BY created_at'),
     query('SELECT * FROM documents ORDER BY created_at'),
     query('SELECT version FROM schema_migrations ORDER BY version'),
+    // Lender KYC (migration 011): details and their documents' records
+    query('SELECT * FROM lender_profiles ORDER BY updated_at'),
+    query('SELECT * FROM lender_documents ORDER BY created_at'),
   ]);
   const bytea = (row) => Object.fromEntries(Object.entries(row).map(
     ([k, v]) => [k, Buffer.isBuffer(v) ? { $b64: v.toString('base64') } : v],
@@ -89,6 +92,8 @@ async function buildSnapshot() {
       organizations: orgs.rows.map(bytea),
       students: students.rows.map(bytea),
       documents: documents.rows.map(bytea),
+      lender_profiles: lenderProfiles.rows.map(bytea),
+      lender_documents: lenderDocuments.rows.map(bytea),
     },
   };
   return snapshot;
@@ -136,6 +141,21 @@ async function runBackup({ log = console.log } = {}) {
       }
     }
 
+    // 2b. Lender KYC documents, the same way (named lender-<id> in the folder).
+    const { rows: lenderPending } = await query(
+      'SELECT id, storage_key FROM lender_documents WHERE backed_up_at IS NULL ORDER BY created_at',
+    );
+    for (const doc of lenderPending) {
+      try {
+        const fileId = await upload(folders.documents.id, `lender-${doc.id}`, await getRaw(doc.storage_key));
+        await query('UPDATE lender_documents SET backed_up_at = now(), backup_file_id = $2 WHERE id = $1', [doc.id, fileId]);
+        details.copied += 1;
+      } catch (err) {
+        details.copyFailed += 1;
+        log(`[backup] could not copy lender document ${doc.id}: ${err.message}`);
+      }
+    }
+
     // 3. Retention.
     const drive = getDrive();
     const snapshots = (await listAll(folders.database.id)).filter((f) => /^db-.*\.bin$/.test(f.name));
@@ -143,7 +163,9 @@ async function runBackup({ log = console.log } = {}) {
       await drive.files.delete({ fileId: old.id });
       details.snapshotsPruned += 1;
     }
-    const { rows: live } = await query('SELECT id::text FROM documents');
+    const { rows: live } = await query(
+      "SELECT id::text FROM documents UNION ALL SELECT 'lender-' || id::text FROM lender_documents",
+    );
     const liveIds = new Set(live.map((r) => r.id));
     const cutoff = Date.now() - ORPHAN_GRACE_DAYS * DAY_MS;
     for (const f of await listAll(folders.documents.id)) {
