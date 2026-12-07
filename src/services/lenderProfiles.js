@@ -22,6 +22,16 @@ const DOC_TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/
 const MAX_DOC_BYTES = 10 * 1024 * 1024;
 const MAX_DOCS = 12;
 const PRODUCT_TYPES = ['secured', 'unsecured'];
+// Why staff sent a document back (shown to the lender with the note).
+const REJECT_REASONS = {
+  blank: 'Blank or empty image',
+  unreadable: 'Blurry or unreadable',
+  wrong_document: 'Wrong document',
+  expired: 'Expired',
+  name_mismatch: 'Name does not match',
+  incomplete: 'Cut off or incomplete',
+  other: 'Other',
+};
 
 class LenderProfileError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -81,6 +91,11 @@ const toProfile = (r) => (r ? {
 const toDocument = (r) => ({
   id: r.id, kind: r.kind, kindLabel: DOC_KINDS[r.kind] || r.kind, name: r.file_name, mimeType: r.mime_type,
   size: Number(r.size_bytes), uploadedBy: r.uploaded_by || '', uploadedAt: r.created_at.toISOString(),
+  status: r.rejected_at ? 'rejected' : 'ok',
+  rejection: r.rejected_at ? {
+    reason: r.reject_reason, reasonLabel: REJECT_REASONS[r.reject_reason] || r.reject_reason || 'Rejected',
+    note: r.reject_note || '', by: r.rejected_by || '', at: r.rejected_at.toISOString(),
+  } : null,
 });
 
 async function getProfile(accountId) {
@@ -96,12 +111,15 @@ async function listDocuments(accountId) {
   return rows.map(toDocument);
 }
 
-// Complete when every required detail is in and one proof document is on file.
+// Complete when every required detail is in, one accepted proof document is
+// on file, and nothing staff rejected is still waiting for a new upload.
 function kycStatus(profile, documents) {
   const missing = [];
+  const rejected = documents.filter((d) => d.status === 'rejected');
   if (!profile) missing.push('details');
-  if (!documents.some((d) => KYC_PROOF.has(d.kind))) missing.push('ID or authorisation letter');
-  return { complete: missing.length === 0, missing };
+  if (!documents.some((d) => KYC_PROOF.has(d.kind) && d.status !== 'rejected')) missing.push('ID or authorisation letter');
+  for (const d of rejected) missing.push(`new ${d.kindLabel.replace(/^./, (c) => c.toLowerCase())}`);
+  return { complete: missing.length === 0, missing, rejected: rejected.length };
 }
 
 // The contact person is the lender account itself, so their name comes from
@@ -144,9 +162,43 @@ async function storeDocument(account, { kind, file }, by) {
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
     [id, account.id, account.orgId, kind, cleanFileName(file.originalname), file.mimetype, stored.sizeBytes, key, stored.sha256, by],
   );
+  // A new upload replaces any rejected document of the same kind.
+  await query(
+    `UPDATE lender_documents SET deleted_at = now(), replaced_by = $3
+     WHERE account_id = $1 AND kind = $2 AND rejected_at IS NOT NULL AND deleted_at IS NULL`,
+    [account.id, kind, id],
+  );
   const { rows } = await query('SELECT * FROM lender_documents WHERE id = $1', [id]);
   forgetKyc(account.id);
   return toDocument(rows[0]);
+}
+
+// Staff send a document back: the lender must upload a new one before they
+// can open student files again.
+async function rejectDocument(accountId, documentId, { reason, note }, by) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(documentId))) return null;
+  if (!REJECT_REASONS[reason]) throw new LenderProfileError('Choose why this document is being rejected');
+  const cleanNote = cleanBlock(note, 300);
+  if (reason === 'other' && cleanNote.length < 3) throw new LenderProfileError('Write what is wrong with the document');
+  const { rows } = await query(
+    `UPDATE lender_documents SET rejected_at = now(), rejected_by = $3, reject_reason = $4, reject_note = $5
+     WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL RETURNING *`,
+    [documentId, accountId, by, reason, cleanNote || null],
+  );
+  forgetKyc(accountId);
+  return rows[0] ? toDocument(rows[0]) : null;
+}
+
+// Undo a rejection made by mistake.
+async function acceptDocument(accountId, documentId) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(documentId))) return null;
+  const { rows } = await query(
+    `UPDATE lender_documents SET rejected_at = NULL, rejected_by = NULL, reject_reason = NULL, reject_note = NULL
+     WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL AND rejected_at IS NOT NULL RETURNING *`,
+    [documentId, accountId],
+  );
+  forgetKyc(accountId);
+  return rows[0] ? toDocument(rows[0]) : null;
 }
 
 // → { document, buffer } or null. Only this lender's live documents.
@@ -208,6 +260,6 @@ async function profilesFor(accountIds) {
 }
 
 module.exports = {
-  DOC_KINDS, PRODUCT_TYPES, LenderProfileError,
-  validate, getProfile, saveProfile, listDocuments, storeDocument, readDocument, removeDocument, kycStatus, profilesFor, storageKeysOf, isKycComplete, forgetKyc,
+  DOC_KINDS, PRODUCT_TYPES, REJECT_REASONS, LenderProfileError,
+  rejectDocument, acceptDocument, validate, getProfile, saveProfile, listDocuments, storeDocument, readDocument, removeDocument, kycStatus, profilesFor, storageKeysOf, isKycComplete, forgetKyc,
 };

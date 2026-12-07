@@ -393,4 +393,40 @@ router.delete('/:id/lender-documents/:docId', verifyJWT, requireStaff, async (re
   }
 });
 
+// POST /api/admins/:id/lender-documents/:docId/reject { reason, note }
+// The lender is asked to upload a new one before opening student files.
+router.post('/:id/lender-documents/:docId/reject', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const document = await lenders.rejectDocument(target.id, req.params.docId, req.body || {}, req.admin.name);
+    if (!document) return res.status(404).json({ success: false, error: 'Document not found' });
+    logAudit({
+      orgId: target.orgId, actor: req.admin.name, role: req.admin.role, action: 'lender.document_reject',
+      target: target.name,
+      details: { kind: document.kind, fileName: document.name, reason: document.rejection.reasonLabel, ...(document.rejection.note && { note: document.rejection.note }) },
+    });
+    res.json({ success: true, document });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// DELETE /api/admins/:id/lender-documents/:docId/reject — undo a rejection
+router.delete('/:id/lender-documents/:docId/reject', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const target = await loadLender(req, res);
+    if (!target) return;
+    const document = await lenders.acceptDocument(target.id, req.params.docId);
+    if (!document) return res.status(404).json({ success: false, error: 'Document not found or not rejected' });
+    logAudit({
+      orgId: target.orgId, actor: req.admin.name, role: req.admin.role, action: 'lender.document_unreject',
+      target: target.name, details: { kind: document.kind, fileName: document.name },
+    });
+    res.json({ success: true, document });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
 module.exports = router;
