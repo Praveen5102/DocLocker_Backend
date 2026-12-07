@@ -339,6 +339,25 @@ async function readDocumentBytes(publicId) {
   return { ...found.doc, buffer: await getDecrypted(found.doc.storageKey, found.doc.sha256) };
 }
 
+// Takes one document out of a Railway student's file (super admin). The row
+// is marked deleted and the encrypted copy stays in the bucket, like a
+// replaced file, so it can be recovered. → true when a live document went.
+async function removeDocument(ref, publicId) {
+  if (ref.kind !== 'railway') throw new Error('removeDocument is for Railway students only');
+  const id = parsePublicId(publicId);
+  if (!id) return false;
+  const { rowCount } = await query(
+    `UPDATE documents SET deleted_at = now()
+      WHERE id = $1 AND student_id = $2 AND org_id = $3 AND deleted_at IS NULL`,
+    [id, ref.studentId, ref.orgId],
+  );
+  if (rowCount) {
+    await query('UPDATE students SET updated_at = now() WHERE id = $1', [ref.studentId]);
+    studentChanged(ref);
+  }
+  return rowCount > 0;
+}
+
 // Permanently removes a Railway student, every document row and every
 // stored object (including replaced versions).
 async function deleteRailwayStudent(ref) {
@@ -374,4 +393,5 @@ module.exports = {
   getDocument,
   readDocumentBytes,
   deleteRailwayStudent,
+  removeDocument,
 };

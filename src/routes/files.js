@@ -3,14 +3,15 @@ const multer  = require('multer');
 const {
   sanitize, buildFolderKey, cleanFolderKey, folderKeyDisplayName,
   getOrCreate, trashFilesByNameExcept, uploadBuffer,
-  findFolderByName, listFilesInFolder, readFileBuffer,
+  findFolderByName, listFilesInFolder, readFileBuffer, trashFile,
 } = require('../services/drive');
 const { convertToPdf, convertHtmlToPdf } = require('../services/pdf');
 const { parseDocument }                  = require('../services/documentParser');
 const { buildEligibilityHtml }           = require('../services/eligibilityReport');
 const {
-  resolveStudent, updateMeta, storeDocument, listDocuments, readDocumentBytes,
+  resolveStudent, updateMeta, storeDocument, listDocuments, readDocumentBytes, removeDocument,
 } = require('../services/studentStore');
+const { visibleFiles } = require('../services/studentFiles');
 const { mergeRecord } = require('../services/recordMerge');
 const { studentChanged } = require('../services/studentEvents');
 const { readerForSlot, slotBase, checkUpload } = require('../services/uploadGate');
@@ -216,6 +217,80 @@ router.post('/upload', verifyJWT, requireStaff, scopedUpload(upload.single('file
   } catch (err) {
     if (err.status) return res.status(err.status).json({ success: false, error: err.message });
     console.error('Upload error:', err.message);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+// ── Super admin: replace or delete one document in a student's file ──────
+// Both find the file among the student's own documents first, so an id from
+// another student (or another company) is never touched.
+const requireSuperadmin = (req, res, next) => (req.admin?.role === 'superadmin'
+  ? next()
+  : res.status(403).json({ success: false, error: 'Only a super admin can replace or delete documents' }));
+
+async function studentDocument(req) {
+  const { studentName, fileId } = req.body || {};
+  if (!studentName || !fileId) {
+    const err = new Error('Missing studentName or fileId'); err.status = 400; throw err;
+  }
+  const ref = await staffStudent(req.admin, cleanFolderKey(studentName));
+  const file = (await visibleFiles(ref)).find((f) => f.id === String(fileId));
+  if (!file) { const err = new Error('That document is no longer in the student’s file'); err.status = 404; throw err; }
+  return { ref, file };
+}
+
+// Takes a document out; recoverable (Railway: marked deleted, the encrypted
+// copy kept; Drive: moved to the trash).
+async function retireDocument(ref, file) {
+  if (ref.kind === 'railway') await removeDocument(ref, file.id);
+  else { await trashFile(file.id); studentChanged(ref); }
+}
+
+// POST /api/documents/replace (multipart: file, studentName, fileId)
+// The new file goes into the same folder under the same name (with its own
+// extension), through the same checks as any upload; then the old one goes.
+router.post('/documents/replace', verifyJWT, requireSuperadmin, scopedUpload(upload.single('file')), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, error: 'Choose a file to upload' });
+    const { ref, file: old } = await studentDocument(req);
+    const ext = (/\.([a-z0-9]+)$/i.exec(req.file.originalname || '') || [])[1];
+    const fileName = `${old.name.replace(/\.[^/.]+$/, '')}.${(ext || 'pdf').toLowerCase()}`;
+    const out = await processUpload(ref, { subFolder: old.group || 'Others', fileName, file: req.file, skipOcr: false, uploadedBy: req.admin.name });
+    if (out.rejected) {
+      logAudit({
+        actor: req.admin.name, role: req.admin.role, action: 'document.rejected',
+        target: ref.key, details: { subFolder: sanitize(old.group || ''), fileName, docType: out.docType },
+      });
+      return res.status(422).json({ success: false, rejected: true, error: out.reason });
+    }
+    if (out.result.fileId !== old.id) await retireDocument(ref, old).catch((e) => console.error('Replace: old copy not removed:', e.message));
+    studentsCache.clear();
+    logAudit({
+      actor: req.admin.name, role: req.admin.role, action: 'document.replace', target: ref.key,
+      details: { subFolder: sanitize(old.group || ''), fileName: out.result.fileName, previous: old.name },
+    });
+    res.json({ success: true, ...out.result, previous: { id: old.id, name: old.name } });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Replace document error:', err.message);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+// POST /api/documents/delete { studentName, fileId }
+router.post('/documents/delete', verifyJWT, requireSuperadmin, async (req, res) => {
+  try {
+    const { ref, file } = await studentDocument(req);
+    await retireDocument(ref, file);
+    studentsCache.clear();
+    logAudit({
+      actor: req.admin.name, role: req.admin.role, action: 'document.delete', target: ref.key,
+      details: { subFolder: sanitize(file.group || ''), fileName: file.name },
+    });
+    res.json({ success: true, removed: { id: file.id, name: file.name } });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Delete document error:', err.message);
     res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
