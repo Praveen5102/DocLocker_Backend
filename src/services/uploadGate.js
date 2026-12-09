@@ -28,10 +28,21 @@ const SLOT_READERS = {
   Aadhar: 'aadhaar',
   '10th_Marksheet': 'ssc',
   '12th_Marksheet': 'certificate',
+  Bank_Statement_6Months: 'bank_statement',
+  // Salaried co-applicants: Form 16 or ITR; self-employed: ITR
+  Form16_ITR_Year1: 'itr',
+  Form16_ITR_Year2: 'itr',
+  Form16_ITR_Year3: 'itr',
+  ITR_Year1: 'itr',
+  ITR_Year2: 'itr',
+  ITR_Year3: 'itr',
 };
 
 // Two-page documents: the first page is the slot name, later pages get _1, _2…
-const slotBase = (fileName) => String(fileName || '').replace(/\.[^.]+$/, '').replace(/_\d+$/, '');
+// Co-applicant files carry a prefix ("Co1_Ravi_Kumar_Financial_PAN"), which
+// is dropped so their ID and bank statement slots are checked too.
+const CO_PREFIX = /^Co\d+_.*_(?:Non)?Financial_/;
+const slotBase = (fileName) => String(fileName || '').replace(/\.[^.]+$/, '').replace(CO_PREFIX, '').replace(/_\d+$/, '');
 const readerForSlot = (fileName) => SLOT_READERS[slotBase(fileName)] || null;
 
 const LABEL = {
@@ -40,6 +51,8 @@ const LABEL = {
   pan: 'a PAN card',
   ssc: 'a 10th marks memo',
   certificate: 'a 12th marks memo',
+  bank_statement: 'a bank statement',
+  itr: 'an income tax return (ITR) or Form 16',
 };
 
 const REJECT_HINT = {
@@ -48,7 +61,17 @@ const REJECT_HINT = {
   pan: 'Please upload the front of your PAN card, with the PAN number clearly visible.',
   ssc: 'Please upload your 10th (SSC) marks memo.',
   certificate: 'Please upload your 12th / Intermediate marks memo.',
+  bank_statement: 'Please upload the statement PDF downloaded from net banking (or clear photos of its pages), showing the account holder and the transactions.',
+  itr: 'Please upload the ITR PDF from the income tax e-filing portal (the ITR-V acknowledgement or the full return), or Form 16 from the employer.',
 };
+
+// A bank statement read is waited for this long before the upload is saved
+// without it (a long scanned statement can take minutes); staff can read it
+// later from the student's profile.
+const BANK_GATE_TIMEOUT_MS = 100 * 1000;
+// Same for a scanned ITR (OCR, up to about a minute).
+const ITR_GATE_TIMEOUT_MS = 90 * 1000;
+const GATE_TIMEOUT_MS = { bank_statement: BANK_GATE_TIMEOUT_MS, itr: ITR_GATE_TIMEOUT_MS };
 
 const PAN_RE = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
 const filled = (v) => v !== undefined && v !== null && String(v).trim() !== '';
@@ -87,6 +110,13 @@ function assess(docType, data, ocrText) {
     case 'certificate':
       if (full.supported !== false) return true;
       return looksLikeMarksMemo(ocrText) ? 'other_board' : false;
+    case 'bank_statement':
+      if (kind === 'bank_statement') return true;
+      if (kind === 'password_protected') return 'locked';
+      return false;
+    // A GST certificate or a bare balance sheet is not income proof
+    case 'itr':
+      return kind === 'itr';
     default:
       return true;
   }
@@ -106,7 +136,7 @@ async function checkUpload({ docType, files, ocrText }) {
   // only waited for when a certificate needs the other-board fallback.
   let data;
   try {
-    data = await readDocument(docType, readable.slice(-4));
+    data = await readDocument(docType, readable.slice(-4), GATE_TIMEOUT_MS[docType] ? { timeoutMs: GATE_TIMEOUT_MS[docType] } : {});
   } catch (err) {
     const reason = err instanceof ReaderError && err.status < 500
       ? `Could not be checked (${err.message}).`
@@ -125,6 +155,12 @@ async function checkUpload({ docType, files, ocrText }) {
         reason: `This doesn’t look like ${LABEL[docType]}. ${REJECT_HINT[docType]}`,
       },
       data,
+    };
+  }
+  if (verdict === 'locked') {
+    return {
+      gate: { status: 'unverified', docType, reason: 'This PDF is password-protected, so it couldn’t be checked. Staff can read it with the password.' },
+      data: null,
     };
   }
   if (verdict === 'other_board') {

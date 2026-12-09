@@ -11,11 +11,11 @@ const { buildEligibilityHtml }           = require('../services/eligibilityRepor
 const {
   resolveStudent, updateMeta, storeDocument, listDocuments, readDocumentBytes, removeDocument,
 } = require('../services/studentStore');
-const { visibleFiles } = require('../services/studentFiles');
+const { visibleFiles, fileBytes } = require('../services/studentFiles');
 const { mergeRecord } = require('../services/recordMerge');
 const { studentChanged } = require('../services/studentEvents');
 const { readerForSlot, slotBase, checkUpload } = require('../services/uploadGate');
-const { summarizeResult, toLegacyParsed } = require('../services/documentReader');
+const { summarizeResult, toLegacyParsed, readDocument, ReaderError, READER_MIME_TYPES } = require('../services/documentReader');
 const { studentsCache }                  = require('../services/cache');
 const { verifyJWT, requireStaff, requireApplicant, scopedUpload } = require('../middleware/auth');
 const { staffStudent } = require('../services/access');
@@ -125,16 +125,27 @@ async function processUpload(ref, { subFolder, fileName, file, skipOcr, uploaded
 
   let check = null;
   if (docType) {
-    const multiPage = docType === 'passport' || docType === 'aadhaar';
+    // An ITR slot can hold the ITR-V, the full return and Form 16 for one
+    // year: they're read together for one combined result.
+    const multiPage = docType === 'passport' || docType === 'aadhaar' || docType === 'itr';
     const context = multiPage
       ? await slotContextPages(ref, section, fileName, [fileName, `${cleanNameNoExt}.pdf`]).catch(() => [])
       : [];
+    const newPart = { buffer: file.buffer, mimetype: file.mimetype, originalname: file.originalname || fileName };
+    // An ITR's every file (ITR-V, full return, Form 16) is a tax document on
+    // its own, so the new one is checked alone — an unrelated file can't
+    // pass on the strength of the year's first page.
+    const alone = docType === 'itr';
     check = await checkUpload({
       docType,
-      files: [...context, { buffer: file.buffer, mimetype: file.mimetype, originalname: file.originalname || fileName }],
+      files: alone ? [newPart] : [...context, newPart],
       ocrText: convertedP.then((c) => c.extractedText),
     });
     if (check.gate.status === 'rejected') return { rejected: true, reason: check.gate.reason, docType };
+    // Accepted: the year's files are then read together for one result.
+    if (alone && context.length && check.data && check.gate.status === 'accepted') {
+      check.data = await readDocument('itr', [...context, newPart].slice(-4)).catch(() => check.data);
+    }
   }
 
   const converted = await convertedP;
@@ -235,6 +246,7 @@ async function studentDocument(req) {
   }
   const ref = await staffStudent(req.admin, cleanFolderKey(studentName));
   const file = (await visibleFiles(ref)).find((f) => f.id === String(fileId));
+  if (file) file.mimeType = file.mimeType || 'application/pdf';
   if (!file) { const err = new Error('That document is no longer in the student’s file'); err.status = 404; throw err; }
   return { ref, file };
 }
@@ -273,6 +285,58 @@ router.post('/documents/replace', verifyJWT, requireSuperadmin, scopedUpload(upl
   } catch (err) {
     if (err.status) return res.status(err.status).json({ success: false, error: err.message });
     console.error('Replace document error:', err.message);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
+
+// POST /api/documents/analyse { studentName, fileId, fileIds?, docType?, password? }
+// Reads a bank statement or income tax return already in the student's file
+// (one uploaded before these were read, one whose read timed out, or a
+// locked statement with its password) and returns the analysis for the
+// profile to keep. fileIds: every page of one slot (an ITR-V + the full
+// return), read together. Staff who can see the student may run it; the
+// password is passed to the reader only.
+const ANALYSE_TYPES = {
+  bank_statement: 'a bank statement',
+  itr: 'an income tax return',
+};
+router.post('/documents/analyse', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const docType = req.body.docType || 'bank_statement';
+    if (!ANALYSE_TYPES[docType]) return res.status(400).json({ success: false, error: 'This document type can’t be analysed.' });
+    const { ref, file } = await studentDocument(req);
+    const extraIds = (Array.isArray(req.body.fileIds) ? req.body.fileIds : []).map(String).filter((id) => id !== file.id).slice(0, 3);
+    const all = extraIds.length ? await visibleFiles(ref) : [];
+    const files = [file, ...extraIds.map((id) => all.find((f) => f.id === id)).filter(Boolean)]
+      .map((f) => ({ ...f, mimeType: f.mimeType || 'application/pdf' }))
+      .filter((f) => READER_MIME_TYPES.has(f.mimeType));
+    if (!files.length) {
+      return res.status(400).json({ success: false, error: 'Only PDF or image files can be read.' });
+    }
+    const parts = await Promise.all(files.map(async (f) => ({ buffer: await fileBytes(ref, f), mimetype: f.mimeType, originalname: f.name })));
+    let data;
+    try {
+      data = await readDocument(docType, parts, docType === 'bank_statement' ? { password: req.body.password || '' } : {});
+    } catch (err) {
+      if (err instanceof ReaderError) return res.status(err.status >= 500 ? 502 : 400).json({ success: false, error: err.message });
+      throw err;
+    }
+    const kind = data?.full?.document_type ?? data?.flat?.document_type;
+    if (kind === 'password_protected') {
+      return res.status(422).json({ success: false, locked: true, error: req.body.password ? 'That password didn’t open the PDF.' : 'This PDF is locked. Enter its password to read it.' });
+    }
+    if (kind !== docType) {
+      return res.status(422).json({ success: false, error: `This file doesn’t look like ${ANALYSE_TYPES[docType]}, so it couldn’t be analysed.` });
+    }
+    const extraction = { ...summarizeResult(docType, data), gate: { status: 'accepted', docType } };
+    logAudit({
+      actor: req.admin.name, role: req.admin.role, action: 'document.extract', target: ref.key,
+      details: { docType, fileName: file.name, pages: parts.length, risk: extraction.flat.risk || null },
+    });
+    res.json({ success: true, extraction });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Analyse document error:', err.message);
     res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });

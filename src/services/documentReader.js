@@ -1,15 +1,16 @@
 // Client for our own document-reading model (10th / SSC, 12th certificate,
-// passport, Aadhaar, PAN, bank statement). Shared by the admin verification tool and the student
+// passport, Aadhaar, PAN, bank statement, income tax return). Shared by the admin verification tool and the student
 // upload flow so both send identical requests and get identical errors.
 
 const READER_BASE_URL = process.env.DOCUMENT_READER_URL || 'https://certificate-reader-production.up.railway.app';
 
-const MAX_FILES = { ssc: 1, certificate: 1, passport: 4, aadhaar: 4, pan: 4, bank_statement: 4 };
+const MAX_FILES = { ssc: 1, certificate: 1, passport: 4, aadhaar: 4, pan: 4, bank_statement: 4, itr: 4 };
 
 // How long to wait for the reader. It reads one document at a time, and a
 // scanned bank statement takes 3–6 s a page — a long scan, or one waiting
 // behind another, can take many minutes (the reader's guide says allow 15).
-const TIMEOUT_MS = { bank_statement: 15 * 60 * 1000 };
+// A scanned ITR goes through OCR (5–60 s; the guide says allow 120+).
+const TIMEOUT_MS = { bank_statement: 15 * 60 * 1000, itr: 3 * 60 * 1000 };
 const DEFAULT_TIMEOUT_MS = 120000;
 
 // What the model accepts — .doc/.docx uploads still go through the old OCR.
@@ -40,7 +41,7 @@ function checkRequest(docType, files) {
 // files: [{ buffer, mimetype, originalname }] (multer's shape)
 // password: a locked bank statement's PDF password — passed through to the
 // reader only, never logged or kept.
-async function readDocument(docType, files, { consent = false, password = '' } = {}) {
+async function readDocument(docType, files, { consent = false, password = '', timeoutMs } = {}) {
   checkRequest(docType, files);
 
   const form = new FormData();
@@ -56,7 +57,7 @@ async function readDocument(docType, files, { consent = false, password = '' } =
     upstream = await fetch(`${READER_BASE_URL}/api/extract`, {
       method: 'POST',
       body: form,
-      signal: AbortSignal.timeout(TIMEOUT_MS[docType] || DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs || TIMEOUT_MS[docType] || DEFAULT_TIMEOUT_MS),
     });
   } catch (err) {
     const timedOut = err.name === 'TimeoutError' || err.name === 'AbortError';
@@ -98,6 +99,48 @@ function summarizeResult(docType, data) {
     },
     seconds: data?.seconds ?? null,
     readAt: new Date().toISOString(),
+    ...(docType === 'bank_statement' && bankExtras(data)),
+    ...(docType === 'itr' && itrExtras(data)),
+  };
+}
+
+const gradedFlags = (full) => (Array.isArray(full.flags) ? full.flags : []).map((f) => (typeof f === 'string'
+  ? { level: null, text: f }
+  : { level: f.level || null, text: f.text || '', items: (f.items || []).slice(0, 6) }));
+
+// An income tax return also keeps the officer's flags, what the file was
+// (acknowledgement only, updated return) and the Form 16 / challan rows.
+// The per-field sources stay in `fields`; the page picture is dropped.
+function itrExtras(data) {
+  const full = data?.full || {};
+  const flat = { ...(data?.flat || {}) };
+  delete flat.file;
+  const pickObj = (o, keys) => (o && typeof o === 'object' ? Object.fromEntries(keys.filter((k) => o[k] != null && o[k] !== '').map((k) => [k, o[k]])) : null);
+  return {
+    flat,
+    flags: gradedFlags(full),
+    notes: full.notes || '',
+    pages: full.pages ?? null,
+    itrType: full.itr_type || null,
+    acknowledgementOnly: full.is_acknowledgement_only ?? null,
+    updatedReturn: full.is_updated_return ?? null,
+    form16: pickObj(full.form16, ['employer', 'employer_tan', 'period_from', 'period_to', 'salary_17_1', 'tax_deducted', 'taxable_income']),
+    challan: pickObj(full.challan, ['amount', 'date_of_deposit', 'tax_type']),
+  };
+}
+
+// A bank statement also keeps the reader's graded red flags and how it was
+// read; the per-row transactions stay out (they'd bloat the record).
+function bankExtras(data) {
+  const full = data?.full || {};
+  const flat = { ...(data?.flat || {}) };
+  delete flat.file;
+  return {
+    flat,
+    flags: gradedFlags(full),
+    source: full.source || null,
+    pages: full.pages ?? null,
+    notes: full.notes || '',
   };
 }
 
