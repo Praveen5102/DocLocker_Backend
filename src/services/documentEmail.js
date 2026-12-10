@@ -33,6 +33,11 @@ function getTransport() {
       port,
       secure: port === 465,
       auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+      // Fail fast when the mail server can't be reached (some hosts block
+      // SMTP ports) so a student isn't left waiting on the default 2 minutes.
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 60000,
     });
   }
   return transport;
