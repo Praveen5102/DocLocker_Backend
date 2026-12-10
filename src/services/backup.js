@@ -71,7 +71,22 @@ async function upload(parentId, name, buffer) {
 
 // ── Snapshot ─────────────────────────────────────────────────────────────────
 
+// Other durable tables carried in the snapshot. Short-lived rows (PIN
+// codes, notifications, job bookkeeping) are left out on purpose.
+const EXTRA_TABLES = [
+  'accounts',
+  'consultancies',
+  'consultancy_requests',
+  'banker_access_requests',
+  'app_settings',
+  'applicant_pins',
+  'application_messages',
+  'application_message_reads',
+  'audit_log',
+];
+
 async function buildSnapshot() {
+  const extras = await Promise.all(EXTRA_TABLES.map((t) => query(`SELECT * FROM ${t} ORDER BY 1`)));
   const [orgs, students, documents, migrations, lenderProfiles, lenderDocuments] = await Promise.all([
     query('SELECT * FROM organizations ORDER BY created_at'),
     query('SELECT * FROM students ORDER BY created_at'),
@@ -94,6 +109,7 @@ async function buildSnapshot() {
       documents: documents.rows.map(bytea),
       lender_profiles: lenderProfiles.rows.map(bytea),
       lender_documents: lenderDocuments.rows.map(bytea),
+      ...Object.fromEntries(EXTRA_TABLES.map((t, i) => [t, extras[i].rows.map(bytea)])),
     },
   };
   return snapshot;
@@ -255,4 +271,4 @@ function scheduleBackups() {
   console.log(`[backup] nightly backups on — next run ${next.toISOString()}`);
 }
 
-module.exports = { runBackup, verifyLatestBackup, scheduleBackups, backupFolders };
+module.exports = { runBackup, verifyLatestBackup, scheduleBackups, backupFolders, buildSnapshot };

@@ -10,6 +10,7 @@ const { includesOwner, ownerOrgId } = require('../services/tenantScope');
 const { parseIdentifier, locateStudent, findMetaFile, warmDriveContacts } = require('../services/studentLocator');
 const { canSeeMeta } = require('../services/access');
 const { findSanctionLetter, LETTER_STAGES } = require('../services/sanctionLetter');
+const { forgetStudent } = require('../services/messages');
 
 const router = express.Router();
 warmDriveContacts();
@@ -123,6 +124,7 @@ router.delete('/', verifyJWT, requireCompanyAdmin, async (req, res) => {
         return res.status(404).json({ success: false, error: 'Student not found — nothing was deleted. Refresh the list and try again.' });
       }
       const { documents } = await deleteRailwayStudent(ref);
+      await forgetStudent(ref.orgId, ref.key);
       studentsCache.clear();
       logAudit({ actor: req.admin.name, role: req.admin.role, action: 'student.delete', target: ref.key, details: { storage: 'railway', documents } });
       return res.json({ success: true, deleted: 1 });
@@ -148,6 +150,8 @@ router.delete('/', verifyJWT, requireCompanyAdmin, async (req, res) => {
         const status = err.code || err.response?.status;
         if (status !== 404) throw err;
       }
+      const deletedFolder = studentFolders.find((f) => f.id === folderId);
+      if (deletedFolder) await forgetStudent(await ownerOrgId(), deletedFolder.name);
       studentsCache.clear();
       logAudit({ actor: req.admin.name, role: req.admin.role, action: 'student.delete', target: studentName || folderId });
       return res.json({ success: true, deleted: 1 });
@@ -169,6 +173,7 @@ router.delete('/', verifyJWT, requireCompanyAdmin, async (req, res) => {
     }
 
     await Promise.all(matches.map((f) => deletePermanently(f.id)));
+    await forgetStudent(await ownerOrgId(), safeName);
 
     // Clear immediately so no request — from this admin or any other admin/
     // advisor session — can read a stale cached copy of the deleted student.

@@ -3,6 +3,7 @@ const { ROOT_FOLDER_ID, findFilesByName, readJsonFile, trashFilesByNameExcept, c
 const { query } = require('../db');
 const { isRailwayStorageReady } = require('../db/startup');
 const { currentScope, ownerOrgId, scopeOrgIds, includesOwner } = require('./tenantScope');
+const { auditRecorded } = require('./auditEvents');
 
 // Where entries go:
 //   - Railway storage ready → Postgres (audit_log table). No size cap, so
@@ -116,6 +117,9 @@ function logAudit(entry) {
   _writeChain = _writeChain.then(() => appendEntry({ ...entry, orgId })).catch((err) => {
     console.error('Audit log write failed:', err.message);
   });
+  // Notifications and the like react to it (services/auditEvents.js).
+  const { actor, role, action, target, details } = entry;
+  auditRecorded({ entry: { actor: actor || 'unknown', role: role || '', action, target: target || '', details: details || null }, scope });
 }
 
 // ── Searching the full history (database) ───────────────────────────────────

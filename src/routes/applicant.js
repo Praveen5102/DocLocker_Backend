@@ -10,7 +10,8 @@ const { staffStudent } = require('../services/access');
 const { mergeStudentMeta } = require('../services/protectedMeta');
 const { isValidIndianMobile, isValidStudentEmail, normalizeIndianMobile } = require('../services/contactValidation');
 const { parseIdentifier, locateStudent } = require('../services/studentLocator');
-const { pinProblem, hasPin, setPin, checkPin, resetPin, signApplicantToken } = require('../services/applicantPins');
+const { pinProblem, hasPin, setPin, checkPin, resetPin, signApplicantToken, issueCode, useCode } = require('../services/applicantPins');
+const { sendMail, maskEmail, isMailConfigured } = require('../services/mailer');
 const { visibleFiles, fileBytes } = require('../services/studentFiles');
 const { getCompany, publicCompany } = require('../services/companies');
 const { findCompanyBySlug, ownerOrgId, runWithScope } = require('../services/tenantScope');
@@ -177,7 +178,11 @@ router.post('/sign-in', studentCompany, async (req, res) => {
     const result = await checkPin(ref.orgId, ref.key, req.body?.pin);
     if (result.noPin) return fail(res, 409, 'Create a PIN to protect your application first.', { needsPin: true });
     if (result.locked) {
-      return fail(res, 423, `Too many wrong PINs. Try again in ${result.minutes} minute${result.minutes === 1 ? '' : 's'}, or ask your advisor to reset your PIN.`, { locked: true });
+      if (result.untilReset) {
+        return fail(res, 423, 'This PIN is locked after too many wrong tries. Choose “Forgot PIN?” to set a new one with a code.', { locked: true, untilReset: true });
+      }
+      const wait = result.minutes >= 120 ? `${Math.round(result.minutes / 60)} hours` : `${result.minutes} minute${result.minutes === 1 ? '' : 's'}`;
+      return fail(res, 423, `Too many wrong PINs. Try again in ${wait}, or choose “Forgot PIN?” to set a new one.`, { locked: true });
     }
     if (result.wrong) {
       auditFor(ref, { actor: 'applicant', role: 'student', action: 'applicant.sign_in_failed', target: ref.key, details: null });
@@ -190,21 +195,76 @@ router.post('/sign-in', studentCompany, async (req, res) => {
   }
 });
 
-// POST /api/applicant/create-pin { identifier, pin } — only while the
-// application has no PIN (older students, or after a staff reset).
+// POST /api/applicant/pin-code { identifier } — before a PIN is created
+// (first visit, after a staff reset) or changed ("forgot PIN"), a 6-digit
+// code goes to the email on the application. No email on file, or email
+// not set up on the server → { sent: false, needsSetupCode: true }: the
+// student asks their advisor for a setup code instead.
+router.post('/pin-code', studentCompany, async (req, res) => {
+  try {
+    const id = parseIdentifier(req.body?.identifier);
+    if (!id) return fail(res, 400, 'Enter the email or 10-digit mobile number you registered with');
+    const found = await locateStudent(id, { viaCompanyLink: req.viaCompanyLink, companyId: req.companyId });
+    const ref = found && (await refFor(found));
+    if (!ref) return fail(res, 404, NOT_FOUND);
+
+    const meta = await inCompanyOf(ref.orgId, () => readMeta(ref)).catch(() => ({}));
+    const email = isValidStudentEmail(String(meta.email || '').trim().toLowerCase()) ? String(meta.email).trim().toLowerCase() : '';
+    if (!email || !isMailConfigured()) return res.json({ success: true, sent: false, needsSetupCode: true });
+
+    const { code } = await issueCode(ref.orgId, ref.key, 'email');
+    const company = await companyOf(ref.orgId);
+    try {
+      await sendMail({
+        to: email,
+        brand: company?.name,
+        subject: `${code} is your DocLocker sign-in code`,
+        heading: 'Your sign-in code',
+        paragraphs: [
+          'Use this code to set the PIN for your education-loan application. It works once and expires in 10 minutes.',
+        ],
+        code,
+        footer: 'If you didn’t ask for this, you can ignore this email — nobody can change your PIN without the code. Never share it with anyone, including our staff.',
+      });
+    } catch (mailErr) {
+      console.error('applicant pin-code email failed:', mailErr.message);
+      return fail(res, 502, 'We couldn’t send the code by email just now. Try again in a minute, or ask your advisor for a setup code.', { needsSetupCode: true });
+    }
+    auditFor(ref, { actor: 'applicant', role: 'student', action: 'applicant.pin_code_sent', target: ref.key, details: null });
+    res.json({ success: true, sent: true, to: maskEmail(email) });
+  } catch (err) {
+    if (err.status === 429) return fail(res, 429, err.message, { retryAfter: err.retryAfter });
+    console.error('applicant pin-code error:', err.message);
+    fail(res, 500, 'Internal server error');
+  }
+});
+
+// POST /api/applicant/create-pin { identifier, pin, code } — sets a new PIN
+// (first one, or replacing a forgotten one) with a one-time code: the one
+// emailed by /pin-code, or a setup code from staff. Signs the student in;
+// every other session ends (the PIN version changes).
 router.post('/create-pin', studentCompany, async (req, res) => {
   try {
     const id = parseIdentifier(req.body?.identifier);
     if (!id) return fail(res, 400, 'Enter the email or 10-digit mobile number you registered with');
     const pinError = pinProblem(req.body?.pin);
     if (pinError) return fail(res, 400, pinError);
+    if (!String(req.body?.code || '').trim()) return fail(res, 400, 'Enter the code we emailed you, or the setup code from your advisor');
     const found = await locateStudent(id, { viaCompanyLink: req.viaCompanyLink, companyId: req.companyId });
     const ref = found && (await refFor(found));
     if (!ref) return fail(res, 404, NOT_FOUND);
 
-    const version = await setPin(ref.orgId, ref.key, req.body.pin, { onlyIfUnset: true });
-    if (version === null) return fail(res, 409, 'This application already has a PIN. Sign in with it, or ask your advisor to reset it.', { hasPin: true });
-    auditFor(ref, { actor: 'applicant', role: 'student', action: 'applicant.pin_set', target: ref.key, details: null });
+    let via;
+    try {
+      via = await useCode(ref.orgId, ref.key, req.body.code);
+    } catch (codeErr) {
+      if (!codeErr.status) throw codeErr;
+      auditFor(ref, { actor: 'applicant', role: 'student', action: 'applicant.pin_code_failed', target: ref.key, details: null });
+      const { codeExpired, codeAttemptsLeft } = codeErr;
+      return fail(res, codeErr.status, codeErr.message, { codeExpired: Boolean(codeExpired), codeAttemptsLeft });
+    }
+    const version = await setPin(ref.orgId, ref.key, req.body.pin);
+    auditFor(ref, { actor: 'applicant', role: 'student', action: 'applicant.pin_set', target: ref.key, details: { via } });
     await signedIn(res, ref, version);
   } catch (err) {
     console.error('applicant create-pin error:', err.message);
@@ -362,9 +422,25 @@ router.get('/pin-status', verifyJWT, requireStaff, async (req, res) => {
   }
 });
 
+// POST /api/applicant/setup-code { studentKey } → { code, expiresAt }
+// A one-time setup code for a student who can't get the emailed code (no
+// email on file, or no access to it). Staff pass it on by phone/WhatsApp;
+// it works once, for 48 hours, and replaces any earlier setup code. Shown
+// to staff only in this response.
+router.post('/setup-code', verifyJWT, requireStaff, async (req, res) => {
+  try {
+    const ref = await staffStudent(req.admin, String(req.body?.studentKey || ''));
+    const { code, expiresAt } = await issueCode(ref.orgId, ref.key, 'setup', { createdBy: req.admin.name });
+    logAudit({ actor: req.admin.name, role: req.admin.role, action: 'applicant.setup_code', target: ref.key, details: null });
+    res.json({ success: true, code, expiresAt });
+  } catch (err) {
+    fail(res, err.status || 500, err.status ? err.message : 'Internal server error');
+  }
+});
+
 // POST /api/applicant/reset-pin { studentKey } — the student forgot their
-// PIN: it's cleared (signing them out everywhere) and they choose a new one
-// on their next visit.
+// PIN: it's cleared (signing them out everywhere) and they set a new one
+// with an emailed code or a setup code.
 router.post('/reset-pin', verifyJWT, requireStaff, async (req, res) => {
   try {
     const ref = await staffStudent(req.admin, String(req.body?.studentKey || ''));

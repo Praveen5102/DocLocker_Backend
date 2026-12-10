@@ -198,4 +198,4 @@ async function queueEmail({ admin, ref, recipients, files, note }) {
   return publicJob(job);
 }
 
-module.exports = { queueEmail, getJob, presets, isConfigured, useTestTransport, buildMessage };
+module.exports = { queueEmail, getJob, presets, isConfigured, useTestTransport, buildMessage, getTransport };

@@ -19,7 +19,7 @@ const crypto = require('crypto');
 const VERSION = 1;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-const PURPOSES = new Set(['records', 'files', 'backups']);
+const PURPOSES = new Set(['records', 'files', 'backups', 'messages', 'notifications']);
 
 let masterKey = null;
 const subkeys = new Map();

@@ -39,6 +39,8 @@ const documentReaderRoutes = require('./routes/documentReader');
 const { initRailwayStorage } = require('./db/startup');
 const studentExtractRoutes = require('./routes/studentExtract');
 const consultanciesRoutes = require('./routes/consultancies');
+const messagesRoutes = require('./routes/messages');
+const notificationRoutes = require('./routes/notifications');
 const documentEmailRoutes = require('./routes/documentEmail');
 
 const app  = express();
@@ -161,7 +163,7 @@ const emailLimiter = rateLimit({
 });
 
 app.use('/api/auth',              authLimiter);
-app.use(['/api/applicant/register', '/api/applicant/lookup', '/api/applicant/sign-in', '/api/applicant/create-pin'], applicantAuthLimiter);
+app.use(['/api/applicant/register', '/api/applicant/lookup', '/api/applicant/sign-in', '/api/applicant/create-pin', '/api/applicant/pin-code'], applicantAuthLimiter);
 app.use('/api/upload',            uploadLimiter);
 app.use('/api/student-upload',    uploadLimiter);
 app.use('/api/student-meta',      apiLimiter);
@@ -180,9 +182,13 @@ app.use('/api/admins',   adminsRoutes);
 app.use('/api/advisors', advisorsRoutes);
 app.use('/api/companies', companiesRoutes);
 app.use('/api/applicant', applicantRoutes);
+app.use('/api/applicant', messagesRoutes.applicantRouter);
+app.use('/api/applicant', notificationRoutes.applicantRouter);
 app.use('/api/students', studentsRoutes);
 app.use('/api/students', bankerAccessRoutes);
 app.use('/api/students', recoveryRoutes);
+app.use('/api/students', messagesRoutes.staffRouter);
+app.use('/api/notifications', notificationRoutes.staffRouter);
 app.use('/api/files',    fileProxyRoutes);
 app.use('/api/audit',    auditRoutes);
 app.use('/api/document-reader', documentReaderRoutes);
