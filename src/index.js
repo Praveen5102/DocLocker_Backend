@@ -129,7 +129,8 @@ const documentReaderLimiter = rateLimit({
   message: { success: false, error: 'Too many document scans, please wait a few minutes and try again.' },
   // Only new scans count: checking on a running bank-statement read (a GET
   // every few seconds) falls under the general API limit instead.
-  skip: (req) => req.method === 'GET',
+  // Superadmin access settings aren't scans either.
+  skip: (req) => req.method === 'GET' || req.path.startsWith('/lenders/'),
 });
 
 // Student-side reads: a full application is passport + Aadhaar + PAN + 12th

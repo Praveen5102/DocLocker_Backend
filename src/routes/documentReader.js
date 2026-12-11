@@ -1,11 +1,28 @@
 const express = require('express');
 const multer = require('multer');
-const { verifyJWT, requireStaff } = require('../middleware/auth');
+const { verifyJWT, requireSuperAdmin } = require('../middleware/auth');
 const { logAudit } = require('../services/auditLog');
 const crypto = require('crypto');
 const { readDocument, checkRequest, ReaderError } = require('../services/documentReader');
+const { findById } = require('../services/accounts');
+const {
+  getAccess, reserveRead, recordRead, getLenderUsage, setLenderAccess, ReaderAccessError,
+} = require('../services/readerAccess');
 
 const router = express.Router();
+
+const isLender = (req) => req.admin?.role === 'banker';
+
+// Lenders use the reader as a metered trial (services/readerAccess.js); staff
+// use it freely. Returns a release() for a lender's reserved read, else null.
+const reserveFor = (req, docType) => (isLender(req) ? reserveRead(req.admin, docType) : Promise.resolve(null));
+
+function sendError(res, err, label) {
+  if (err instanceof ReaderAccessError) return res.status(err.status).json({ success: false, error: err.message, ...err.extra });
+  if (err instanceof ReaderError) return res.status(err.status).json({ success: false, error: err.message });
+  console.error(`${label}:`, err.message);
+  return res.status(500).json({ success: false, error: 'Internal server error' });
+}
 
 // Memory storage — files are forwarded straight through to the reader and
 // never touch our own Drive storage, so there's nothing to clean up.
@@ -14,28 +31,31 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024, files: 4 },
 });
 
-// POST /api/document-reader/extract — staff only (superadmin/advisor).
+// POST /api/document-reader/extract — staff, and lenders the superadmin has
+// switched on (their types only, counted against their free reads).
 // Body (multipart/form-data): doc_type, files (1-4), consent (aadhaar only).
 // Standalone verification tool: nothing is saved to Drive or attached to a
 // student record.
-router.post('/extract', verifyJWT, requireStaff, upload.array('files', 4), async (req, res) => {
+router.post('/extract', verifyJWT, upload.array('files', 4), async (req, res) => {
+  let release = null;
   try {
     const docType = req.body.doc_type;
     const files = req.files || [];
+    release = await reserveFor(req, docType);
     const data = await readDocument(docType, files, { consent: req.body.consent === 'yes' });
+    if (release) await recordRead(req.admin, docType, { fileCount: files.length, seconds: data?.seconds ?? null });
 
     logAudit({
       actor: req.admin.name, role: req.admin.role, action: 'document_reader.extract',
       target: docType, details: { fileCount: files.length, seconds: data?.seconds ?? null },
     });
 
-    res.json({ success: true, result: data });
+    const readerAccess = release ? await getAccess(req.admin.id) : undefined;
+    res.json({ success: true, result: data, ...(readerAccess && { readerAccess }) });
   } catch (err) {
-    if (err instanceof ReaderError) {
-      return res.status(err.status).json({ success: false, error: err.message });
-    }
-    console.error('documentReader extract error:', err.message);
-    res.status(500).json({ success: false, error: 'Internal server error' });
+    sendError(res, err, 'documentReader extract error');
+  } finally {
+    release?.();
   }
 });
 
@@ -55,7 +75,8 @@ function sweepJobs() {
 
 // POST /api/document-reader/jobs — same body as /extract, plus password
 // (bank statements). → { jobId }
-router.post('/jobs', verifyJWT, requireStaff, upload.array('files', 4), (req, res) => {
+router.post('/jobs', verifyJWT, upload.array('files', 4), async (req, res) => {
+  let release = null;
   try {
     sweepJobs();
     const docType = req.body.doc_type;
@@ -65,13 +86,21 @@ router.post('/jobs', verifyJWT, requireStaff, upload.array('files', 4), (req, re
     if (running >= MAX_RUNNING_PER_PERSON) {
       return res.status(429).json({ success: false, error: 'You already have documents being read. Wait for them to finish.' });
     }
+    release = await reserveFor(req, docType);
 
     const id = crypto.randomUUID();
     const job = { owner: req.admin.id, docType, status: 'running', startedAt: Date.now() };
     jobs.set(id, job);
-    const actor = { name: req.admin.name, role: req.admin.role };
+    const actor = { ...req.admin };
+    const done = release;
+    release = null; // the job releases it when the read ends
     readDocument(docType, files, { consent: req.body.consent === 'yes', password: req.body.password })
-      .then((data) => {
+      .then(async (data) => {
+        if (done) {
+          await recordRead(actor, docType, { fileCount: files.length, seconds: data?.seconds ?? null })
+            .catch((err) => console.error('reader usage record failed:', err.message));
+          job.readerAccess = await getAccess(actor.id).catch(() => undefined);
+        }
         Object.assign(job, { status: 'done', result: data, finishedAt: Date.now() });
         logAudit({ actor: actor.name, role: actor.role, action: 'document_reader.extract', target: docType, details: { fileCount: files.length, seconds: data?.seconds ?? null } });
       })
@@ -79,17 +108,18 @@ router.post('/jobs', verifyJWT, requireStaff, upload.array('files', 4), (req, re
         const known = err instanceof ReaderError;
         if (!known) console.error('documentReader job error:', err.message);
         Object.assign(job, { status: 'failed', error: known ? err.message : 'Internal server error', code: known ? err.status : 500, finishedAt: Date.now() });
-      });
+      })
+      .finally(() => done?.());
     res.status(202).json({ success: true, jobId: id });
   } catch (err) {
-    if (err instanceof ReaderError) return res.status(err.status).json({ success: false, error: err.message });
-    console.error('documentReader job start error:', err.message);
-    res.status(500).json({ success: false, error: 'Internal server error' });
+    sendError(res, err, 'documentReader job start error');
+  } finally {
+    release?.();
   }
 });
 
 // GET /api/document-reader/jobs/:id → { status: running | done | failed, ... }
-router.get('/jobs/:id', verifyJWT, requireStaff, (req, res) => {
+router.get('/jobs/:id', verifyJWT, (req, res) => {
   const job = jobs.get(req.params.id);
   // Someone else's job looks exactly like a missing one.
   if (!job || job.owner !== req.admin.id) return res.status(404).json({ success: false, error: 'This read has expired. Start it again.' });
@@ -97,7 +127,49 @@ router.get('/jobs/:id', verifyJWT, requireStaff, (req, res) => {
   if (job.status === 'running') return res.json({ success: true, status: 'running', seconds });
   jobs.delete(req.params.id); // handed over once
   if (job.status === 'failed') return res.status(job.code || 500).json({ success: false, status: 'failed', error: job.error });
-  res.json({ success: true, status: 'done', seconds, result: job.result });
+  res.json({ success: true, status: 'done', seconds, result: job.result, ...(job.readerAccess && { readerAccess: job.readerAccess }) });
+});
+
+// ── Access ───────────────────────────────────────────────────────────────────
+// GET /api/document-reader/access — what the signed-in person may read.
+router.get('/access', verifyJWT, async (req, res) => {
+  try {
+    if (!isLender(req)) return res.json({ success: true, access: { staff: true, enabled: true, canRead: true, plan: 'staff', remaining: null } });
+    res.json({ success: true, access: await getAccess(req.admin.id) });
+  } catch (err) {
+    sendError(res, err, 'reader access error');
+  }
+});
+
+// GET /api/document-reader/lenders/:id/access — superadmin: a lender's
+// access and usage.
+router.get('/lenders/:id/access', verifyJWT, requireSuperAdmin, async (req, res) => {
+  try {
+    res.json({ success: true, access: await getLenderUsage(req.params.id) });
+  } catch (err) {
+    sendError(res, err, 'reader lender access error');
+  }
+});
+
+// PUT /api/document-reader/lenders/:id/access { enabled?, plan?, freeLimit? }
+router.put('/lenders/:id/access', verifyJWT, requireSuperAdmin, express.json(), async (req, res) => {
+  try {
+    const { enabled, plan, freeLimit } = req.body || {};
+    const change = {
+      ...(typeof enabled === 'boolean' && { enabled }),
+      ...(plan !== undefined && { plan }),
+      ...(freeLimit !== undefined && { freeLimit: Number(freeLimit) }),
+    };
+    const access = await setLenderAccess(req.params.id, change, req.admin.name);
+    const lender = await findById(req.params.id);
+    logAudit({
+      actor: req.admin.name, role: req.admin.role, action: 'document_reader.access_change',
+      target: lender?.name || req.params.id, details: { ...change, lender: lender?.bank || '' },
+    });
+    res.json({ success: true, access });
+  } catch (err) {
+    sendError(res, err, 'reader lender access update error');
+  }
 });
 
 module.exports = router;
