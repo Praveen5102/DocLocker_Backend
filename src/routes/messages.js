@@ -8,16 +8,11 @@
 // The student (mounted at /api/applicant):
 //   GET  /messages, POST /messages { body }, POST /messages/read
 //
-// New messages send a short email alert to the other side (never the text
-// itself), at most one per thread per person every 15 minutes.
+// Messages send no email; people see new ones in the app's notifications.
 const express = require('express');
 const { verifyJWT, requireApplicant } = require('../middleware/auth');
 const { staffStudent } = require('../services/access');
-const { findByName } = require('../services/accounts');
 const { logAudit } = require('../services/auditLog');
-const { sendMail, isMailConfigured } = require('../services/mailer');
-const { getCompany } = require('../services/companies');
-const { ownerOrgId } = require('../services/tenantScope');
 const messages = require('../services/messages');
 const { markThreadRead } = require('../services/notifications');
 
@@ -28,62 +23,12 @@ const fail = (res, err) => {
 };
 
 const studentName = (ref, meta) => meta.name || ref.key.split('__')[0];
-const threadLabel = ({ channel, lender }) => (channel === 'lender' ? `lender conversation (${lender})` : channel === 'internal' ? 'internal notes' : 'conversation');
-
-// ── Email alerts ─────────────────────────────────────────────────────────────
-const lastAlert = new Map(); // `${org}|${key}|${channel}|${lender}|${to}` → time
-const ALERT_GAP = 15 * 60 * 1000;
-
-async function accountEmail(name, orgId) {
-  const acct = name ? await findByName(name).catch(() => null) : null;
-  // Only an active account of the same company (or a Flyurdream superadmin)
-  if (!acct || acct.status !== 'active' || !acct.email) return null;
-  return acct.orgId === orgId || acct.role === 'superadmin' ? acct.email : null;
-}
-
-async function alertRecipients({ actor, thread, meta, ref }) {
-  if (thread.channel === 'internal') return [];
-  if (thread.channel === 'student') {
-    if (actor.type === 'student') return [await accountEmail(meta.advisor, ref.orgId)];
-    return [meta.email];
-  }
-  // lender thread
-  if (actor.type === 'banker') return [await accountEmail(meta.advisor, ref.orgId)];
-  return [await accountEmail(thread.lender, ref.orgId)];
-}
-
-async function sendAlerts({ actor, thread, meta, ref, kind }) {
-  if (!isMailConfigured()) return;
-  const to = [...new Set((await alertRecipients({ actor, thread, meta, ref })).filter(Boolean).map((e) => String(e).toLowerCase()))];
-  if (!to.length) return;
-  const company = ref.orgId === (await ownerOrgId()) ? null : await getCompany(ref.orgId).catch(() => null);
-  const appId = meta.applicationId ? ` (${meta.applicationId})` : '';
-  const what = { query: 'a query', document_request: 'a document request', status: 'a status update', decision: 'a decision' }[kind] || 'a new message';
-  const forStudent = thread.channel === 'student' && actor.type !== 'student';
-  for (const email of to) {
-    const key = `${ref.orgId}|${ref.key}|${thread.channel}|${thread.lender}|${email}`;
-    if (Date.now() - (lastAlert.get(key) || 0) < ALERT_GAP) continue;
-    lastAlert.set(key, Date.now());
-    sendMail({
-      to: email,
-      brand: company?.name,
-      subject: forStudent ? `New message about your application${appId}` : `New message on ${studentName(ref, meta)}${appId}`,
-      heading: forStudent ? 'You have a new message' : `New message from ${actor.name}`,
-      paragraphs: forStudent
-        ? [`${actor.name} sent you ${what} about your education-loan application.`, 'Sign in to your application to read it and reply.']
-        : [`${actor.name} sent ${what} in the ${threadLabel(thread)} for ${studentName(ref, meta)}${appId}.`, 'Sign in to DocLocker to read it and reply.'],
-      footer: 'For your privacy, the message itself is not included in this email.',
-    }).catch((err) => console.error('message alert email failed:', err.message));
-  }
-}
 
 async function afterPost(req, ref, actor, out) {
   logAudit({
     actor: actor.name, role: actor.role, action: 'message.post', target: ref.key,
     details: { channel: out.thread.channel, ...(out.thread.lender && { lender: out.thread.lender }), kind: out.message.kind },
   });
-  sendAlerts({ actor, thread: out.thread, meta: out.meta, ref, kind: out.message.kind })
-    .catch((err) => console.error('message alerts failed:', err.message));
 }
 
 const threadOf = (src) => ({ channel: String(src.channel || ''), lender: String(src.lender || '') });

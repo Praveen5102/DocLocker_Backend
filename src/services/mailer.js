@@ -1,4 +1,4 @@
-// Short transactional emails (sign-in codes, message alerts) from the
+// Short transactional emails (sign-in codes) from the
 // DocLocker mailbox. Same setup as documentEmail.js (Brevo API, or SMTP_USER /
 // SMTP_PASS, optional SMTP_HOST / SMTP_PORT / MAIL_FROM_NAME), so there is
 // nothing extra to pay for or configure.
