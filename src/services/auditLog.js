@@ -127,9 +127,18 @@ function logAudit(entry) {
 // filter those, so anything older (an access removal from last month) simply
 // wasn't there to find. This searches every entry in the database, a page at
 // a time. Returns null when the database isn't in use (callers fall back).
-//   group: 'lender_access' = every banker_access.* action
-//   search: part of a student's name, or of the lender's name
+//   group: one of AUDIT_GROUPS below (e.g. 'lender_access' = banker_access.*)
+//   search: part of a student's name, the lender's name, or who did it
 //   before: the id of the last entry already shown ("Load more")
+// Fixed SQL patterns only; the group name picks one, it is never interpolated.
+const AUDIT_GROUPS = {
+  lender_access: ["banker_access.%"],
+  sign_in: ["auth.%", "applicant.sign_in_failed", "applicant.pin_%", "applicant.setup_code"],
+  students: ["student.%", "applicant.submit", "loan_status.%", "sanction_letter.%", "summary.%", "message.%"],
+  documents: ["document.%", "document_reader.%"],
+  accounts: ["admin.%", "company.%", "consultancy.%", "lender.%"],
+};
+
 async function searchAuditLog({ action, group, actor, search, before, limit = 100 } = {}) {
   if (!isRailwayStorageReady()) return null;
   const params = [await scopeOrgIds()];
@@ -137,12 +146,12 @@ async function searchAuditLog({ action, group, actor, search, before, limit = 10
   const param = (value) => { params.push(value); return `$${params.length}`; };
 
   if (action) where.push(`action = ${param(String(action))}`);
-  else if (group === 'lender_access') where.push("action LIKE 'banker_access.%'");
+  else if (Object.hasOwn(AUDIT_GROUPS, String(group))) where.push(`(${AUDIT_GROUPS[group].map((g) => `action LIKE '${g}'`).join(' OR ')})`);
   if (actor) where.push(`lower(actor) = lower(${param(String(actor).trim())})`);
   const term = String(search || '').trim();
   if (term) {
     const p = param(`%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
-    where.push(`(target ILIKE ${p} OR details->>'banker' ILIKE ${p})`);
+    where.push(`(target ILIKE ${p} OR details->>'banker' ILIKE ${p} OR actor ILIKE ${p})`);
   }
   const beforeId = /^db-(\d+)$/.exec(String(before || ''));
   if (beforeId) where.push(`id < ${param(Number(beforeId[1]))}`);
