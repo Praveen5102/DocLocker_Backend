@@ -1,7 +1,9 @@
 // Emails a student's documents from the DocLocker mailbox, in the
 // background: the request returns a job at once and the page checks on it.
 //
-// Sending uses Gmail SMTP with an app password for the sending account:
+// Sending uses Brevo's HTTPS API when BREVO_API_KEY is set (production:
+// Railway's Hobby plan blocks SMTP ports), with MAIL_FROM as the verified
+// sender. Otherwise Gmail SMTP with an app password for the sending account:
 //   SMTP_USER   the mailbox, e.g. doclocker20@gmail.com
 //   SMTP_PASS   its Gmail app password (Google Account > Security >
 //               2-Step Verification > App passwords); never the real password
@@ -20,12 +22,20 @@ const presets = () => (process.env.DOCUMENT_EMAIL_PRESETS
   ? process.env.DOCUMENT_EMAIL_PRESETS.split(',').map((s) => s.trim()).filter(Boolean)
   : DEFAULT_PRESETS);
 
-const isConfigured = () => Boolean(process.env.SMTP_USER && process.env.SMTP_PASS);
+const { createBrevoTransport } = require('./brevoTransport');
+
+const useBrevo = () => Boolean(process.env.BREVO_API_KEY);
+// The address emails come from
+const senderAddress = () => (useBrevo() ? (process.env.MAIL_FROM || process.env.SMTP_USER || '') : (process.env.SMTP_USER || ''));
+const isConfigured = () => (useBrevo()
+  ? Boolean(senderAddress())
+  : Boolean(process.env.SMTP_USER && process.env.SMTP_PASS));
 
 let transport = null;
 let testTransport = null;
 function getTransport() {
   if (testTransport) return testTransport;
+  if (!transport && useBrevo()) transport = createBrevoTransport({ apiKey: process.env.BREVO_API_KEY });
   if (!transport) {
     const port = Number(process.env.SMTP_PORT) || 465;
     transport = nodemailer.createTransport({
@@ -48,8 +58,9 @@ function useTestTransport(t) { testTransport = t; }
 const EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[a-z]{2,}$/i;
 const MAX_RECIPIENTS = 5;
 const MAX_FILES = 30;
-// Gmail takes 25 MB per email after encoding; files go out in parts below this
-const PART_BYTES = 17 * 1024 * 1024;
+// Gmail takes 25 MB per email after encoding, Brevo 20 MB; attachments grow
+// by a third when encoded, so files go out in parts below this
+const partBytes = () => (useBrevo() ? 10 : 17) * 1024 * 1024;
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
 // Kept in memory for a day; the outcome is also in the audit log.
@@ -129,13 +140,13 @@ function buildMessage({ studentName, applicationId, labels, sender, company, not
   return { subject, text, html };
 }
 
-// Files into emails of at most PART_BYTES each (one oversize file goes alone)
+// Files into emails of at most partBytes() each (one oversize file goes alone)
 function intoParts(files) {
   const parts = [];
   let cur = [];
   let size = 0;
   for (const f of files) {
-    if (cur.length && size + f.buffer.length > PART_BYTES) { parts.push(cur); cur = []; size = 0; }
+    if (cur.length && size + f.buffer.length > partBytes()) { parts.push(cur); cur = []; size = 0; }
     cur.push(f);
     size += f.buffer.length;
   }
@@ -157,7 +168,7 @@ async function run(job, ref) {
     }
     const parts = intoParts(loaded);
     job.parts = parts.length;
-    const from = { name: process.env.MAIL_FROM_NAME || 'DocLocker', address: process.env.SMTP_USER };
+    const from = { name: process.env.MAIL_FROM_NAME || 'DocLocker', address: senderAddress() };
     for (let i = 0; i < parts.length; i++) {
       const msg = buildMessage({
         studentName, applicationId: meta.applicationId || '', labels: parts[i].map((f) => f.label),
@@ -176,8 +187,8 @@ async function run(job, ref) {
     job.status = 'failed';
     job.finishedAt = Date.now();
     // Say what went wrong in the person's terms; the detail goes to the log
-    job.error = /auth|535|534|invalid login|username and password/i.test(err.message)
-      ? 'The DocLocker mailbox refused the sign-in. Check SMTP_USER and the app password on the server.'
+    job.error = /auth|535|534|invalid login|username and password|Brevo 40[13]|unauthori/i.test(err.message)
+      ? 'The DocLocker mailbox refused the sign-in. Check the email settings on the server.'
       : /could not be read/.test(err.message) ? err.message : 'The email could not be sent. Try again in a few minutes.';
     console.error('document email failed:', err.message);
     logAudit({ orgId: job.orgId, actor: job.requestedBy, role: job.role, action: 'document.email_failed', target: job.studentKey,
@@ -188,7 +199,7 @@ async function run(job, ref) {
 // Checks everything, queues the job and returns it straight away
 async function queueEmail({ admin, ref, recipients, files, note }) {
   if (!isConfigured() && !testTransport) {
-    throw Object.assign(new Error('Email isn\'t set up on the server yet. Add SMTP_USER and SMTP_PASS (a Gmail app password) to the backend settings.'), { status: 503 });
+    throw Object.assign(new Error('Email isn\'t set up on the server yet. Add BREVO_API_KEY and MAIL_FROM to the backend settings.'), { status: 503 });
   }
   const to = cleanRecipients(recipients);
   const picked = await pickFiles(ref, files);
@@ -203,4 +214,4 @@ async function queueEmail({ admin, ref, recipients, files, note }) {
   return publicJob(job);
 }
 
-module.exports = { queueEmail, getJob, presets, isConfigured, useTestTransport, buildMessage, getTransport };
+module.exports = { queueEmail, getJob, presets, isConfigured, senderAddress, useTestTransport, buildMessage, getTransport };

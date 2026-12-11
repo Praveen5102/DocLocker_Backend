@@ -1,8 +1,8 @@
 // Short transactional emails (sign-in codes, message alerts) from the
-// DocLocker mailbox. Same Gmail SMTP setup as documentEmail.js (SMTP_USER /
+// DocLocker mailbox. Same setup as documentEmail.js (Brevo API, or SMTP_USER /
 // SMTP_PASS, optional SMTP_HOST / SMTP_PORT / MAIL_FROM_NAME), so there is
 // nothing extra to pay for or configure.
-const { getTransport, isConfigured } = require('./documentEmail');
+const { getTransport, isConfigured, senderAddress } = require('./documentEmail');
 
 const fromName = (brand) => (brand ? `${brand} via DocLocker` : (process.env.MAIL_FROM_NAME || 'DocLocker'));
 
@@ -36,7 +36,7 @@ async function sendMail({ to, subject, heading, paragraphs, code, footer, brand 
   }
   const text = [heading, ...(paragraphs || []), code ? `Code: ${code}` : '', footer || ''].filter(Boolean).join('\n\n');
   await getTransport().sendMail({
-    from: { name: fromName(brand), address: process.env.SMTP_USER },
+    from: { name: fromName(brand), address: senderAddress() },
     to,
     subject,
     text,

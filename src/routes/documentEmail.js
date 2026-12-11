@@ -14,7 +14,7 @@ router.get('/email/settings', verifyJWT, requireStaff, (req, res) => {
   res.json({
     success: true,
     configured: mail.isConfigured(),
-    from: process.env.SMTP_USER || '',
+    from: mail.senderAddress(),
     presets: req.admin.company?.kind === 'owner' ? mail.presets() : [],
   });
 });
